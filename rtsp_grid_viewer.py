@@ -45,20 +45,30 @@ from urllib.parse import quote, urlsplit, urlunsplit
 
 os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")   # must be set before importing cv2
 import cv2  # noqa: E402
+import numpy as np  # noqa: E402
 from PySide6.QtCore import QObject, QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QImage, QKeySequence, QPainter, QPen
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QGroupBox, QHeaderView, QPlainTextEdit,
-    QProgressBar, QTableWidget, QTableWidgetItem, QComboBox, QDialog, QDialogButtonBox,
-    QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPushButton,
-    QSizePolicy, QSpinBox, QSplitter, QStatusBar, QToolBar, QVBoxLayout, QWidget,
+    QAbstractItemView, QApplication, QCheckBox, QDoubleSpinBox, QGroupBox, QHeaderView,
+    QPlainTextEdit, QProgressBar, QTableWidget, QTableWidgetItem, QComboBox, QDialog,
+    QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout,
+    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
+    QPushButton, QSizePolicy, QSpinBox, QSplitter, QStatusBar, QToolBar, QVBoxLayout,
+    QWidget,
 )
 
 APP_NAME = "RTSP Camera Grid"
 CONFIG_PATH = Path.home() / ".rtsp_grid_viewer.json"
 DEFAULT_SNAPSHOT_DIR = str(Path.home() / "Pictures" / "rtsp_snapshots")
+APP_DIR = Path(__file__).resolve().parent
+DEFAULT_CLIP_MODEL = str(APP_DIR / "container_clip.onnx")
+DEFAULT_CONTAINER_DIR = str(APP_DIR / "container_images")
+DEFAULT_CLIP_REFS_DIR = str(APP_DIR / "container_refs")
 IDLE_READ_TIMEOUT_MS = 60_000     # how long a quiet camera may send nothing before we reconnect
+
+CLIP_MEAN = np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float32)
+CLIP_STD = np.array([0.26862954, 0.26130258, 0.27577711], dtype=np.float32)
+CAPTURE_MODES = ("On arrival / change", "Periodic while present")
 
 LAYOUTS = {
     "Auto": None,
@@ -104,6 +114,7 @@ class Camera:
     transport: str = "tcp"        # "tcp" | "udp"
     rotation: int = 0             # 0 / 90 / 180 / 270
     enabled: bool = True
+    auto_capture: bool = True
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
 
     def source(self):
@@ -125,6 +136,16 @@ class Settings:
     show_overlay: bool = True
     snapshot_dir: str = DEFAULT_SNAPSHOT_DIR
     show_sidebar: bool = True
+    clip_enabled: bool = True
+    clip_model_path: str = DEFAULT_CLIP_MODEL
+    container_dir: str = DEFAULT_CONTAINER_DIR
+    clip_refs_dir: str = DEFAULT_CLIP_REFS_DIR
+    clip_interval_ms: int = 500
+    clip_baseline_threshold: float = 0.85
+    clip_ref_threshold: float = 0.78
+    clip_cooldown_sec: float = 3.0
+    clip_capture_mode: str = "On arrival / change"
+    clip_stamp_datetime: bool = True
 
 
 def inject_credentials(url: str, user: str, pwd: str) -> str:
@@ -247,6 +268,477 @@ def is_live_source(source) -> bool:
 
 
 ROTATIONS = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+
+
+# --------------------------------------------------------------------------- CLIP container capture
+
+def _sanitize_name(name: str) -> str:
+    cleaned = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in name).strip("_")
+    return cleaned or "camera"
+
+
+def _l2_normalize(vec: np.ndarray) -> np.ndarray:
+    v = np.asarray(vec, dtype=np.float32).ravel()
+    norm = float(np.linalg.norm(v))
+    return v / norm if norm > 1e-12 else v
+
+
+def stamp_datetime(frame: np.ndarray, captured_at: datetime, camera_name: str | None = None) -> np.ndarray:
+    """Draw a legible date and timestamp banner onto a copy of the frame."""
+    annotated = frame.copy()
+    h, w = annotated.shape[:2]
+    timestamp_text = captured_at.strftime("%Y-%m-%d %H:%M:%S")
+    label = f"{camera_name} | {timestamp_text}" if camera_name else timestamp_text
+
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    scale = max(0.55, min(1.8, w / 1100.0))
+    thickness = max(2, int(round(scale * 2.2)))
+    (tw, th), baseline = cv2.getTextSize(label, font, scale, thickness)
+
+    pad_x = max(12, int(16 * scale))
+    pad_y = max(8, int(12 * scale))
+    margin = max(12, int(16 * scale))
+    x1 = margin
+    y2 = h - margin
+    y1 = max(0, y2 - th - baseline - 2 * pad_y)
+    x2 = min(w - 1, x1 + tw + 2 * pad_x)
+
+    overlay = annotated.copy()
+    cv2.rectangle(overlay, (x1, y1), (x2, y2), (15, 15, 15), -1)
+    cv2.addWeighted(overlay, 0.72, annotated, 0.28, 0, annotated)
+    text_org = (x1 + pad_x, y2 - pad_y - baseline // 2)
+    cv2.putText(annotated, label, text_org, font, scale, (255, 255, 255), thickness, cv2.LINE_AA)
+    return annotated
+
+
+def save_container_image(
+    frame: np.ndarray,
+    captured_at: datetime,
+    output_dir: Path,
+    camera_name: str,
+    stamp: bool = True,
+) -> Path:
+    """Save a full-resolution container frame with optional date/time banner."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    img = stamp_datetime(frame, captured_at, camera_name=camera_name) if stamp else frame
+    prefix = f"{_sanitize_name(camera_name)}_"
+    ms = captured_at.microsecond // 1000
+    out_path = output_dir / f"{prefix}container_{captured_at:%Y%m%d_%H%M%S}_{ms:03d}.jpg"
+    if out_path.exists():
+        seq = 1
+        while True:
+            cand = output_dir / f"{prefix}container_{captured_at:%Y%m%d_%H%M%S}_{ms:03d}_{seq:02d}.jpg"
+            if not cand.exists():
+                out_path = cand
+                break
+            seq += 1
+    cv2.imwrite(str(out_path), img, [cv2.IMWRITE_JPEG_QUALITY, 95])
+    return out_path
+
+
+class ClipEmbedder:
+    """Thread-safe wrapper around container_clip.onnx (512-D CLIP visual encoder)."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._net = None
+        self._ort_session = None
+        self._ort_input_name = "image"
+        self.model_path = ""
+        self.backend = ""
+        self.error = ""
+
+    @property
+    def ready(self) -> bool:
+        return self._net is not None or self._ort_session is not None
+
+    def load(self, model_path: str) -> tuple[bool, str]:
+        path = Path(model_path).expanduser()
+        with self._lock:
+            self._net = None
+            self._ort_session = None
+            self.model_path = str(path)
+            self.backend = ""
+            self.error = ""
+
+            if not path.is_file():
+                self.error = f"Model not found: {path.name}"
+                return False, self.error
+
+            try:
+                import onnxruntime as ort  # type: ignore
+                sess = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+                self._ort_session = sess
+                self._ort_input_name = sess.get_inputs()[0].name
+                self.backend = "onnxruntime"
+                return True, f"CLIP ready (onnxruntime · {path.name})"
+            except ImportError:
+                pass
+            except Exception as exc:
+                self.error = f"ONNX Runtime load error: {exc}"
+
+            try:
+                self._net = cv2.dnn.readNetFromONNX(str(path))
+                self.backend = "opencv-dnn"
+                self.error = ""
+                return True, f"CLIP ready (OpenCV DNN · {path.name})"
+            except Exception as exc:
+                self.error = f"CLIP load failed: {exc}"
+                return False, self.error
+
+    @staticmethod
+    def preprocess(frame_bgr: np.ndarray) -> np.ndarray:
+        rgb = cv2.cvtColor(
+            cv2.resize(frame_bgr, (224, 224), interpolation=cv2.INTER_CUBIC),
+            cv2.COLOR_BGR2RGB,
+        )
+        arr = (rgb.astype(np.float32) / 255.0 - CLIP_MEAN) / CLIP_STD
+        return np.transpose(arr, (2, 0, 1))[None, ...].astype(np.float32)
+
+    def embed(self, frame_bgr: np.ndarray) -> np.ndarray | None:
+        blob = self.preprocess(frame_bgr)
+        with self._lock:
+            if self._ort_session is not None:
+                out = self._ort_session.run(None, {self._ort_input_name: blob})[0]
+                return _l2_normalize(out)
+            if self._net is not None:
+                self._net.setInput(blob)
+                out = self._net.forward()
+                return _l2_normalize(out.copy())
+        return None
+
+
+class ClipCameraTracker:
+    """
+    Per-camera container detector driven by CLIP visual embeddings.
+
+    Works in two modes seamlessly:
+      1. Reference-guided: if positive container reference images exist in
+         `container_refs/container/`, matches live embeddings against container
+         references vs empty-gate baseline/references.
+      2. Zero-config baseline: learns the empty gate scene on warmup (or uses a
+         saved per-camera baseline) and triggers when CLIP cosine similarity to
+         the empty baseline drops below `baseline_threshold`.
+    """
+
+    WARMUP_SAMPLES = 5
+    CONFIRM_HITS = 2
+    EXIT_HITS = 3
+    NOVELTY_THRESHOLD = 0.92
+
+    def __init__(self, baseline_emb: np.ndarray | None = None, manual_baseline: bool = False):
+        self.baseline_emb = baseline_emb
+        self.manual_baseline = manual_baseline
+        self._warmup_embs: list[np.ndarray] = []
+        self.state = "IDLE" if baseline_emb is not None else "WARMUP"
+        self._confirm = 0
+        self._exit = 0
+        self._last_capture_ts: float | None = None
+        self._last_capture_emb: np.ndarray | None = None
+
+    def set_baseline(self, emb: np.ndarray, manual: bool = True):
+        self.baseline_emb = _l2_normalize(emb)
+        self.manual_baseline = manual
+        self._warmup_embs.clear()
+        self.state = "IDLE"
+        self._confirm = 0
+        self._exit = 0
+
+    def reset(self):
+        self.baseline_emb = None
+        self.manual_baseline = False
+        self._warmup_embs.clear()
+        self.state = "WARMUP"
+        self._confirm = 0
+        self._exit = 0
+
+    def process(
+        self,
+        emb: np.ndarray,
+        pos_refs: np.ndarray | None,
+        neg_refs: np.ndarray | None,
+        baseline_threshold: float,
+        ref_threshold: float,
+        cooldown_sec: float,
+        capture_mode: str,
+        now_mono: float | None = None,
+    ) -> tuple[bool, str, float, str]:
+        """Return (should_capture, state, display_score, detail)."""
+        if now_mono is None:
+            now_mono = time.monotonic()
+
+        if self.state == "WARMUP":
+            self._warmup_embs.append(emb)
+            if len(self._warmup_embs) >= self.WARMUP_SAMPLES:
+                self.baseline_emb = _l2_normalize(np.mean(self._warmup_embs, axis=0))
+                self._warmup_embs.clear()
+                self.state = "IDLE"
+                return False, self.state, 1.0, "Baseline ready"
+            return False, self.state, 0.0, f"Warmup {len(self._warmup_embs)}/{self.WARMUP_SAMPLES}"
+
+        base_sim = float(np.dot(emb, self.baseline_emb)) if self.baseline_emb is not None else 1.0
+        neg_sims = [base_sim]
+        if neg_refs is not None and len(neg_refs):
+            neg_sims.append(float(np.max(neg_refs @ emb)))
+        neg_sim = max(neg_sims)
+
+        if pos_refs is not None and len(pos_refs):
+            pos_sim = float(np.max(pos_refs @ emb))
+            detected = pos_sim >= ref_threshold and pos_sim > neg_sim + 0.01
+            score = pos_sim
+            detail = f"ref {pos_sim:.2f} | bg {neg_sim:.2f}"
+        else:
+            detected = base_sim < baseline_threshold
+            score = base_sim
+            detail = f"bg {base_sim:.2f}"
+
+        if self.state == "IDLE":
+            if detected:
+                self._confirm += 1
+                if self._confirm >= self.CONFIRM_HITS:
+                    self.state = "PRESENT"
+                    self._confirm = 0
+                    self._exit = 0
+                    return self._maybe_capture(emb, cooldown_sec, now_mono, force_arrival=True), self.state, score, detail
+            else:
+                self._confirm = 0
+                # Slowly adapt auto-learned empty baseline to daylight drift when clearly idle
+                if (
+                    not self.manual_baseline
+                    and self.baseline_emb is not None
+                    and base_sim >= max(baseline_threshold + 0.05, 0.90)
+                ):
+                    self.baseline_emb = _l2_normalize(0.98 * self.baseline_emb + 0.02 * emb)
+            return False, self.state, score, detail
+
+        # self.state == "PRESENT"
+        if not detected:
+            self._exit += 1
+            if self._exit >= self.EXIT_HITS:
+                self.state = "IDLE"
+                self._confirm = 0
+                self._exit = 0
+            return False, self.state, score, detail
+
+        self._exit = 0
+        if capture_mode == "Periodic while present":
+            cap = self._maybe_capture(emb, cooldown_sec, now_mono, force_arrival=True)
+        else:
+            novel = (
+                self._last_capture_emb is None
+                or float(np.dot(emb, self._last_capture_emb)) < self.NOVELTY_THRESHOLD
+            )
+            cap = self._maybe_capture(emb, cooldown_sec, now_mono, force_arrival=novel)
+        return cap, self.state, score, detail
+
+    def _maybe_capture(self, emb: np.ndarray, cooldown_sec: float, now_mono: float, force_arrival: bool) -> bool:
+        if not force_arrival:
+            return False
+        if self._last_capture_ts is not None and (now_mono - self._last_capture_ts) < cooldown_sec:
+            return False
+        self._last_capture_ts = now_mono
+        self._last_capture_emb = emb
+        return True
+
+
+class ClipCaptureService(QObject):
+    """Background CLIP inference & container image capture service shared across cameras."""
+
+    model_status = Signal(bool, str)              # ready, message
+    camera_state = Signal(str, str, float, str)   # cam_id, state, score, detail
+    container_captured = Signal(str, str, float)  # cam_id, saved_path, score
+
+    def __init__(self, settings: Settings, parent=None):
+        super().__init__(parent)
+        self.settings = settings
+        self.embedder = ClipEmbedder()
+        self._lock = threading.Lock()
+        self._cv = threading.Condition(self._lock)
+        self._pending: dict[str, tuple[str, np.ndarray]] = {}
+        self._trackers: dict[str, ClipCameraTracker] = {}
+        self._pos_refs: np.ndarray | None = None
+        self._neg_refs: np.ndarray | None = None
+        self._running = True
+        self._loaded_model_path = ""
+        self._loaded_refs_dir = ""
+        self._thread = threading.Thread(target=self._run, name="clip-capture", daemon=True)
+        self._thread.start()
+        QTimer.singleShot(0, self.reload_config)
+
+    def is_enabled(self) -> bool:
+        return bool(self.settings.clip_enabled and self.embedder.ready)
+
+    def reload_config(self):
+        model_path = self.settings.clip_model_path
+        refs_dir = self.settings.clip_refs_dir
+        if model_path != self._loaded_model_path or not self.embedder.ready:
+            ok, msg = self.embedder.load(model_path)
+            self._loaded_model_path = model_path
+            self._loaded_refs_dir = ""  # force ref re-encoding with new model
+            try:
+                self.model_status.emit(ok, msg)
+            except RuntimeError:
+                pass
+        if refs_dir != self._loaded_refs_dir:
+            self._loaded_refs_dir = refs_dir
+            threading.Thread(target=self._load_references, args=(refs_dir,), daemon=True).start()
+
+    def _baselines_dir(self) -> Path:
+        return Path(self.settings.clip_refs_dir) / "baselines"
+
+    def _load_saved_baseline(self, cam_id: str) -> np.ndarray | None:
+        p = self._baselines_dir() / f"{_sanitize_name(cam_id)}.npy"
+        if not p.is_file():
+            return None
+        try:
+            arr = np.load(str(p))
+            return _l2_normalize(arr) if arr.size == 512 else None
+        except Exception:
+            return None
+
+    def _encode_folder(self, folder: Path) -> np.ndarray | None:
+        if not folder.is_dir() or not self.embedder.ready:
+            return None
+        embs = []
+        for p in sorted(folder.iterdir()):
+            if p.is_file() and p.suffix.lower() in IMAGE_EXTS:
+                img = cv2.imread(str(p))
+                if img is not None:
+                    emb = self.embedder.embed(img)
+                    if emb is not None:
+                        embs.append(emb)
+        return np.vstack(embs).astype(np.float32) if embs else None
+
+    def _load_references(self, refs_dir_str: str):
+        refs_dir = Path(refs_dir_str)
+        pos_dir = refs_dir / "container"
+        pos = self._encode_folder(pos_dir if pos_dir.is_dir() else refs_dir)
+        neg = self._encode_folder(refs_dir / "empty")
+        with self._lock:
+            self._pos_refs = pos
+            self._neg_refs = neg
+
+    def submit(self, cam_id: str, cam_name: str, frame_bgr: np.ndarray):
+        if not self.is_enabled() or not self._running:
+            return
+        with self._cv:
+            self._pending[cam_id] = (cam_name, frame_bgr)
+            self._cv.notify()
+
+    def set_empty_baseline(self, cam_id: str, frame_bgr: np.ndarray) -> bool:
+        if not self.embedder.ready:
+            return False
+        emb = self.embedder.embed(frame_bgr)
+        if emb is None:
+            return False
+        bdir = self._baselines_dir()
+        bdir.mkdir(parents=True, exist_ok=True)
+        np.save(str(bdir / f"{_sanitize_name(cam_id)}.npy"), emb)
+        with self._lock:
+            tracker = self._trackers.setdefault(cam_id, ClipCameraTracker())
+            tracker.set_baseline(emb, manual=True)
+        try:
+            self.camera_state.emit(cam_id, "IDLE", 1.0, "Empty baseline set")
+        except RuntimeError:
+            pass
+        return True
+
+    def reset_baseline(self, cam_id: str):
+        p = self._baselines_dir() / f"{_sanitize_name(cam_id)}.npy"
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+        with self._lock:
+            tracker = self._trackers.get(cam_id)
+            if tracker:
+                tracker.reset()
+        try:
+            self.camera_state.emit(cam_id, "WARMUP", 0.0, "Re-learning baseline")
+        except RuntimeError:
+            pass
+
+    def save_container_reference(self, cam_name: str, frame_bgr: np.ndarray) -> Path | None:
+        pos_dir = Path(self.settings.clip_refs_dir) / "container"
+        pos_dir.mkdir(parents=True, exist_ok=True)
+        path = pos_dir / f"{_sanitize_name(cam_name)}_ref_{datetime.now():%Y%m%d_%H%M%S}.jpg"
+        cv2.imwrite(str(path), frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        if self.embedder.ready:
+            emb = self.embedder.embed(frame_bgr)
+            if emb is not None:
+                with self._lock:
+                    row = emb[None, :].astype(np.float32)
+                    self._pos_refs = row if self._pos_refs is None else np.vstack([self._pos_refs, row])
+        return path
+
+    def ref_counts(self) -> tuple[int, int]:
+        with self._lock:
+            p = 0 if self._pos_refs is None else len(self._pos_refs)
+            n = 0 if self._neg_refs is None else len(self._neg_refs)
+            return p, n
+
+    def clear_camera(self, cam_id: str):
+        with self._lock:
+            self._pending.pop(cam_id, None)
+
+    def stop(self):
+        with self._cv:
+            self._running = False
+            self._pending.clear()
+            self._cv.notify_all()
+
+    def _run(self):
+        while self._running:
+            with self._cv:
+                while self._running and not self._pending:
+                    self._cv.wait(timeout=0.5)
+                if not self._running:
+                    break
+                cam_id, (cam_name, frame) = self._pending.popitem()
+                pos_refs = self._pos_refs
+                neg_refs = self._neg_refs
+
+            if not self.is_enabled():
+                continue
+            emb = self.embedder.embed(frame)
+            if emb is None:
+                continue
+
+            with self._lock:
+                tracker = self._trackers.get(cam_id)
+                if tracker is None:
+                    saved = self._load_saved_baseline(cam_id)
+                    tracker = ClipCameraTracker(baseline_emb=saved, manual_baseline=saved is not None)
+                    self._trackers[cam_id] = tracker
+                should_cap, state, score, detail = tracker.process(
+                    emb=emb,
+                    pos_refs=pos_refs,
+                    neg_refs=neg_refs,
+                    baseline_threshold=self.settings.clip_baseline_threshold,
+                    ref_threshold=self.settings.clip_ref_threshold,
+                    cooldown_sec=self.settings.clip_cooldown_sec,
+                    capture_mode=self.settings.clip_capture_mode,
+                )
+
+            try:
+                self.camera_state.emit(cam_id, state, score, detail)
+            except RuntimeError:
+                self._running = False
+                break
+
+            if should_cap:
+                try:
+                    out_path = save_container_image(
+                        frame=frame,
+                        captured_at=datetime.now(),
+                        output_dir=Path(self.settings.container_dir),
+                        camera_name=cam_name,
+                        stamp=self.settings.clip_stamp_datetime,
+                    )
+                    self.container_captured.emit(cam_id, str(out_path), score)
+                except Exception as exc:
+                    print(f"[CLIP capture] Failed saving container image: {exc}", file=sys.stderr)
 
 
 class StreamSignals(QObject):
@@ -260,9 +752,12 @@ class StreamWorker:
 
     MAX_READ_FAILS = 25
 
-    def __init__(self, cam: Camera, max_fps: int):
+    def __init__(self, cam: Camera, max_fps: int, clip_service: ClipCaptureService | None = None,
+                 clip_interval_ms: int = 500):
         self.cam = cam
         self.max_fps = max(1, max_fps)
+        self.clip_service = clip_service
+        self.clip_interval_ms = max(100, clip_interval_ms)
         self.signals = StreamSignals()
         self.last_frame = None          # full-resolution BGR frame (for snapshots)
         self._target = (640, 360)
@@ -332,7 +827,7 @@ class StreamWorker:
             self._emit("state", "live", "")
             file_fps = cap.get(cv2.CAP_PROP_FPS) if not live else 0
             frame_period = 1.0 / file_fps if file_fps and file_fps > 0 else 1 / 25
-            fails, frames, last_emit = 0, 0, 0.0
+            fails, frames, last_emit, last_clip = 0, 0, 0.0, 0.0
             t0 = time.monotonic()
 
             while self._running:
@@ -357,15 +852,27 @@ class StreamWorker:
                     self._emit("fps", frames / (now - t0))
                     frames, t0 = 0, now
 
-                if now - last_emit >= 1.0 / self.max_fps:
+                need_display = now - last_emit >= 1.0 / self.max_fps
+                need_clip = (
+                    self.clip_service is not None
+                    and self.cam.auto_capture
+                    and self.clip_service.is_enabled()
+                    and (now - last_clip >= self.clip_interval_ms / 1000.0)
+                )
+
+                if need_display or need_clip:
                     ok, frame = cap.retrieve()
                     if ok and frame is not None:
-                        last_emit = now
                         if self.cam.rotation in ROTATIONS:
                             frame = cv2.rotate(frame, ROTATIONS[self.cam.rotation])
                         with self._lock:
                             self.last_frame = frame    # snapshots: at most 1/max_fps old
-                        self._emit("frame", self._to_qimage(frame))
+                        if need_display:
+                            last_emit = now
+                            self._emit("frame", self._to_qimage(frame))
+                        if need_clip:
+                            last_clip = now
+                            self.clip_service.submit(self.cam.id, self.cam.name, frame.copy())
 
                 if not live:                           # play files in real time
                     delay = frame_period - (time.monotonic() - loop_start)
@@ -401,6 +908,8 @@ class VideoTile(QWidget):
         self.worker: StreamWorker | None = None
         self._image: QImage | None = None
         self._state, self._message, self._fps = "stopped", "Idle", 0.0
+        self._clip_state, self._clip_score, self._clip_detail = "", 0.0, ""
+        self._capture_flash_until = 0.0
         self.keep_aspect = True
         self.show_overlay = True
         self.is_selected = False
@@ -427,6 +936,18 @@ class VideoTile(QWidget):
             self.worker.stop()
         self.worker = None
         self._state, self._message, self._fps = "stopped", "Idle", 0.0
+        self._clip_state, self._clip_score, self._clip_detail = "", 0.0, ""
+
+    def set_clip_state(self, state: str, score: float, detail: str):
+        self._clip_state = state
+        self._clip_score = score
+        self._clip_detail = detail
+        self.update()
+
+    def flash_captured(self):
+        self._capture_flash_until = time.monotonic() + 1.5
+        self.update()
+        QTimer.singleShot(1550, self.update)
 
     # slots
     def on_frame(self, img: QImage):
@@ -508,8 +1029,40 @@ class VideoTile(QWidget):
             p.setPen(Qt.PenStyle.NoPen)
             p.drawEllipse(QPoint(r.width() - 12, bar_h // 2), 5, 5)
 
-        # selection border
-        if self.is_selected:
+        # CLIP container badge
+        flashing = time.monotonic() < self._capture_flash_until
+        if self.show_overlay and self.cam.auto_capture and self._clip_state and self._state == "live":
+            if flashing:
+                badge_bg = QColor(35, 175, 80, 210)
+                badge_text = f"CAPTURED · {self._clip_detail}" if self._clip_detail else "CAPTURED"
+            elif self._clip_state == "PRESENT":
+                badge_bg = QColor(225, 130, 25, 200)
+                badge_text = f"CONTAINER · {self._clip_detail}" if self._clip_detail else "CONTAINER"
+            elif self._clip_state == "WARMUP":
+                badge_bg = QColor(40, 40, 45, 170)
+                badge_text = self._clip_detail or "CLIP warmup"
+            else:
+                badge_bg = QColor(20, 22, 26, 150)
+                badge_text = f"CLIP · {self._clip_detail}" if self._clip_detail else "CLIP"
+            f = QFont(self.font())
+            f.setPointSize(8)
+            f.setBold(flashing or self._clip_state == "PRESENT")
+            p.setFont(f)
+            fm = p.fontMetrics()
+            bw = min(r.width() - 16, fm.horizontalAdvance(badge_text) + 14)
+            bh = 20
+            brect = QRect(8, r.height() - bh - 8, bw, bh)
+            p.fillRect(brect, badge_bg)
+            p.setPen(QColor(250, 250, 250))
+            p.drawText(brect.adjusted(6, 0, -6, 0),
+                       Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, badge_text)
+
+        # capture flash / selection border
+        if flashing:
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(60, 220, 100), 3))
+            p.drawRect(r.adjusted(2, 2, -2, -2))
+        elif self.is_selected:
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(QColor(70, 150, 255), 2))
             p.drawRect(r.adjusted(1, 1, -1, -1))
@@ -556,6 +1109,8 @@ class CameraDialog(QDialog):
         self.rotation.setCurrentText(str(cam.rotation if cam else 0))
         self.enabled = QCheckBox("Show in grid")
         self.enabled.setChecked(cam.enabled if cam else True)
+        self.auto_capture = QCheckBox("Auto-capture containers (CLIP)")
+        self.auto_capture.setChecked(cam.auto_capture if cam else True)
 
         self.test_btn = QPushButton("Test connection")
         self.test_btn.clicked.connect(self._test)
@@ -571,6 +1126,7 @@ class CameraDialog(QDialog):
         form.addRow("Transport", self.transport)
         form.addRow("Rotation (°)", self.rotation)
         form.addRow("", self.enabled)
+        form.addRow("", self.auto_capture)
         test_row = QHBoxLayout()
         test_row.addWidget(self.test_btn)
         test_row.addWidget(self.test_result, 1)
@@ -610,6 +1166,7 @@ class CameraDialog(QDialog):
             transport=self.transport.currentText(),
             rotation=int(self.rotation.currentText()),
             enabled=self.enabled.isChecked(),
+            auto_capture=self.auto_capture.isChecked(),
         )
         if self._cam_id:
             cam.id = self._cam_id
@@ -661,6 +1218,7 @@ class SettingsDialog(QDialog):
     def __init__(self, settings: Settings, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Settings")
+        self.setMinimumWidth(520)
         self.max_fps = QSpinBox()
         self.max_fps.setRange(1, 60)
         self.max_fps.setValue(settings.max_fps)
@@ -671,7 +1229,7 @@ class SettingsDialog(QDialog):
         self.overlay.setChecked(settings.show_overlay)
         self.snap_dir = QLineEdit(settings.snapshot_dir)
         browse = QPushButton("Browse…")
-        browse.clicked.connect(self._browse)
+        browse.clicked.connect(lambda: self._browse_dir(self.snap_dir, "Snapshot folder"))
         row = QHBoxLayout()
         row.addWidget(self.snap_dir)
         row.addWidget(browse)
@@ -681,23 +1239,114 @@ class SettingsDialog(QDialog):
         form.addRow("", self.keep_aspect)
         form.addRow("", self.overlay)
         form.addRow("Snapshot folder", row)
+
+        # CLIP container auto-capture settings
+        self.clip_enabled = QCheckBox("Enable CLIP container auto-capture")
+        self.clip_enabled.setChecked(settings.clip_enabled)
+        self.clip_model = QLineEdit(settings.clip_model_path)
+        model_btn = QPushButton("Browse…")
+        model_btn.clicked.connect(self._browse_model)
+        model_row = QHBoxLayout()
+        model_row.addWidget(self.clip_model)
+        model_row.addWidget(model_btn)
+
+        self.container_dir = QLineEdit(settings.container_dir)
+        cdir_btn = QPushButton("Browse…")
+        cdir_btn.clicked.connect(lambda: self._browse_dir(self.container_dir, "Container output folder"))
+        cdir_row = QHBoxLayout()
+        cdir_row.addWidget(self.container_dir)
+        cdir_row.addWidget(cdir_btn)
+
+        self.refs_dir = QLineEdit(settings.clip_refs_dir)
+        refs_btn = QPushButton("Browse…")
+        refs_btn.clicked.connect(lambda: self._browse_dir(self.refs_dir, "Reference images folder"))
+        refs_row = QHBoxLayout()
+        refs_row.addWidget(self.refs_dir)
+        refs_row.addWidget(refs_btn)
+
+        self.capture_mode = QComboBox()
+        self.capture_mode.addItems(CAPTURE_MODES)
+        self.capture_mode.setCurrentText(
+            settings.clip_capture_mode if settings.clip_capture_mode in CAPTURE_MODES else CAPTURE_MODES[0]
+        )
+        self.clip_interval = QSpinBox()
+        self.clip_interval.setRange(100, 5000)
+        self.clip_interval.setSingleStep(100)
+        self.clip_interval.setValue(settings.clip_interval_ms)
+        self.clip_interval.setSuffix(" ms")
+
+        self.base_thresh = QDoubleSpinBox()
+        self.base_thresh.setRange(0.50, 0.98)
+        self.base_thresh.setSingleStep(0.01)
+        self.base_thresh.setDecimals(2)
+        self.base_thresh.setValue(settings.clip_baseline_threshold)
+        self.base_thresh.setToolTip("Trigger when similarity to empty baseline drops below this value.")
+
+        self.ref_thresh = QDoubleSpinBox()
+        self.ref_thresh.setRange(0.50, 0.98)
+        self.ref_thresh.setSingleStep(0.01)
+        self.ref_thresh.setDecimals(2)
+        self.ref_thresh.setValue(settings.clip_ref_threshold)
+        self.ref_thresh.setToolTip("Trigger when similarity to container reference images reaches this value.")
+
+        self.cooldown = QDoubleSpinBox()
+        self.cooldown.setRange(0.5, 120.0)
+        self.cooldown.setSingleStep(0.5)
+        self.cooldown.setDecimals(1)
+        self.cooldown.setValue(settings.clip_cooldown_sec)
+        self.cooldown.setSuffix(" s")
+
+        self.stamp_dt = QCheckBox("Stamp date & time on captured container images")
+        self.stamp_dt.setChecked(settings.clip_stamp_datetime)
+
+        clip_box = QGroupBox("Container Auto-Capture (container_clip.onnx)")
+        cf = QFormLayout(clip_box)
+        cf.addRow("", self.clip_enabled)
+        cf.addRow("ONNX model", model_row)
+        cf.addRow("Output folder", cdir_row)
+        cf.addRow("Reference folder", refs_row)
+        cf.addRow("Capture mode", self.capture_mode)
+        cf.addRow("Check interval", self.clip_interval)
+        cf.addRow("Empty baseline threshold", self.base_thresh)
+        cf.addRow("Reference match threshold", self.ref_thresh)
+        cf.addRow("Cooldown", self.cooldown)
+        cf.addRow("", self.stamp_dt)
+
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         lay = QVBoxLayout(self)
         lay.addLayout(form)
+        lay.addWidget(clip_box)
         lay.addWidget(buttons)
 
-    def _browse(self):
-        d = QFileDialog.getExistingDirectory(self, "Snapshot folder", self.snap_dir.text())
+    def _browse_dir(self, target: QLineEdit, title: str):
+        d = QFileDialog.getExistingDirectory(self, title, target.text())
         if d:
-            self.snap_dir.setText(d)
+            target.setText(d)
+
+    def _browse_model(self):
+        p, _ = QFileDialog.getOpenFileName(
+            self, "Select CLIP ONNX model", self.clip_model.text(), "ONNX Models (*.onnx);;All Files (*)"
+        )
+        if p:
+            self.clip_model.setText(p)
 
     def apply_to(self, s: Settings):
         s.max_fps = self.max_fps.value()
         s.keep_aspect = self.keep_aspect.isChecked()
         s.show_overlay = self.overlay.isChecked()
         s.snapshot_dir = self.snap_dir.text().strip() or DEFAULT_SNAPSHOT_DIR
+        s.clip_enabled = self.clip_enabled.isChecked()
+        s.clip_model_path = self.clip_model.text().strip() or DEFAULT_CLIP_MODEL
+        s.container_dir = self.container_dir.text().strip() or DEFAULT_CONTAINER_DIR
+        s.clip_refs_dir = self.refs_dir.text().strip() or DEFAULT_CLIP_REFS_DIR
+        s.clip_capture_mode = self.capture_mode.currentText()
+        s.clip_interval_ms = self.clip_interval.value()
+        s.clip_baseline_threshold = self.base_thresh.value()
+        s.clip_ref_threshold = self.ref_thresh.value()
+        s.clip_cooldown_sec = self.cooldown.value()
+        s.clip_stamp_datetime = self.stamp_dt.isChecked()
 
 
 # --------------------------------------------------------------------------- brand auto-detect
@@ -1049,6 +1698,13 @@ class MainWindow(QMainWindow):
         self.solo_id: str | None = None
         self.selected_id: str | None = None
         self._fillers: list[QWidget] = []
+        self._captured_count = 0
+        self._clip_status_text = "CLIP: loading…"
+
+        self.clip_service = ClipCaptureService(self.settings, self)
+        self.clip_service.model_status.connect(self._on_clip_model_status)
+        self.clip_service.camera_state.connect(self._on_clip_camera_state)
+        self.clip_service.container_captured.connect(self._on_container_captured)
 
         self._build_ui()
         self._populate_list()
@@ -1094,6 +1750,13 @@ class MainWindow(QMainWindow):
         tb.addAction(act("Snapshot", self.snapshot_selected, "Ctrl+S", "Snapshot of selected camera"))
         tb.addAction(act("Snapshot all", self.snapshot_all, "Ctrl+Shift+S"))
         tb.addAction(act("Reconnect all", self.reconnect_all, "Ctrl+R"))
+        tb.addSeparator()
+        self.clip_act = QAction("Auto-Capture (CLIP)", self)
+        self.clip_act.setCheckable(True)
+        self.clip_act.setChecked(self.settings.clip_enabled)
+        self.clip_act.setToolTip("Automatically capture container images using container_clip.onnx")
+        self.clip_act.toggled.connect(self._toggle_clip_capture)
+        tb.addAction(self.clip_act)
         tb.addSeparator()
         tb.addAction(act("Sidebar", self.toggle_sidebar, "Ctrl+B"))
         tb.addAction(act("Fullscreen", self.toggle_fullscreen, "F11"))
@@ -1210,6 +1873,7 @@ class MainWindow(QMainWindow):
                 tile = self.tiles.pop(cid)
                 tile.detach()
                 self.workers.pop(cid, None)
+                self.clip_service.clear_camera(cid)
                 tile.setParent(None)
                 tile.deleteLater()
 
@@ -1246,7 +1910,7 @@ class MainWindow(QMainWindow):
                 self.grid.addWidget(tile, i // cols, i % cols)
                 tile.show()
                 if cam.id not in self.workers:
-                    w = StreamWorker(cam, self.settings.max_fps)
+                    w = StreamWorker(cam, self.settings.max_fps, self.clip_service, self.settings.clip_interval_ms)
                     tile.attach(w)
                     self.workers[cam.id] = w
                     w.start()
@@ -1336,6 +2000,9 @@ class MainWindow(QMainWindow):
             self._save()
             self._populate_list()
             self._restart_stream(cid)
+            if cid in self.tiles:
+                self.tiles[cid].cam = new
+                self.tiles[cid].update()
 
     def remove_camera(self, cid):
         cam = self._cam(cid)
@@ -1376,10 +2043,20 @@ class MainWindow(QMainWindow):
         self.refresh_grid()
 
     def _tile_menu(self, cid, pos):
+        cam = self._cam(cid)
         m = QMenu(self)
         m.addAction("Single view" if not self.solo_id else "Back to grid", lambda: self._toggle_solo(cid))
         m.addAction("Snapshot", lambda: self._snapshot(cid, notify=True))
         m.addAction("Reconnect", lambda: self._restart_stream(cid))
+        if cam is not None:
+            m.addSeparator()
+            auto_act = m.addAction("Auto-capture containers (CLIP)")
+            auto_act.setCheckable(True)
+            auto_act.setChecked(cam.auto_capture)
+            auto_act.toggled.connect(lambda on: self._toggle_cam_auto_capture(cid, on))
+            m.addAction("Set empty baseline (now)", lambda: self._set_empty_baseline(cid))
+            m.addAction("Save as container reference", lambda: self._save_container_ref(cid))
+            m.addAction("Reset CLIP baseline", lambda: self._reset_clip_baseline(cid))
         m.addSeparator()
         m.addAction("Edit…", lambda: self.edit_camera(cid))
         m.addAction("Hide from grid", lambda: self._hide(cid))
@@ -1460,19 +2137,98 @@ class MainWindow(QMainWindow):
             old_fps = self.settings.max_fps
             dlg.apply_to(self.settings)
             self._save()
-            if self.settings.max_fps != old_fps:
-                for w in self.workers.values():
+            self.clip_act.blockSignals(True)
+            self.clip_act.setChecked(self.settings.clip_enabled)
+            self.clip_act.blockSignals(False)
+            self.clip_service.reload_config()
+            for w in self.workers.values():
+                if self.settings.max_fps != old_fps:
                     w.max_fps = self.settings.max_fps
+                w.clip_interval_ms = max(100, self.settings.clip_interval_ms)
             for t in self.tiles.values():
                 t.keep_aspect = self.settings.keep_aspect
                 t.show_overlay = self.settings.show_overlay
+                if not self.settings.clip_enabled:
+                    t.set_clip_state("", 0.0, "")
                 t.update()
+            self._update_status()
+
+    # ---------------- CLIP container capture callbacks
+    def _toggle_clip_capture(self, enabled: bool):
+        self.settings.clip_enabled = enabled
+        self._save()
+        if not enabled:
+            for t in self.tiles.values():
+                t.set_clip_state("", 0.0, "")
+        self._update_status()
+
+    def _toggle_cam_auto_capture(self, cid: str, enabled: bool):
+        cam = self._cam(cid)
+        if cam:
+            cam.auto_capture = enabled
+            self._save()
+            if cid in self.tiles and not enabled:
+                self.tiles[cid].set_clip_state("", 0.0, "")
+
+    def _set_empty_baseline(self, cid: str):
+        w = self.workers.get(cid)
+        frame = w.snapshot() if w else None
+        if frame is None:
+            self.statusBar().showMessage("No frame available yet to set empty baseline.", 4000)
+            return
+        if self.clip_service.set_empty_baseline(cid, frame):
+            self.statusBar().showMessage("Empty gate baseline updated for camera.", 5000)
+        else:
+            self.statusBar().showMessage("CLIP model is not loaded.", 5000)
+
+    def _save_container_ref(self, cid: str):
+        w = self.workers.get(cid)
+        cam = self._cam(cid)
+        frame = w.snapshot() if w else None
+        if frame is None or cam is None:
+            self.statusBar().showMessage("No frame available yet to save as reference.", 4000)
+            return
+        path = self.clip_service.save_container_reference(cam.name, frame)
+        pos_cnt, _ = self.clip_service.ref_counts()
+        self.statusBar().showMessage(f"Saved container reference ({pos_cnt} total): {path}", 6000)
+
+    def _reset_clip_baseline(self, cid: str):
+        self.clip_service.reset_baseline(cid)
+        self.statusBar().showMessage("CLIP baseline reset; re-learning from live stream.", 4000)
+
+    def _on_clip_model_status(self, ready: bool, msg: str):
+        self._clip_status_text = msg if ready else f"CLIP error: {msg}"
+        self._update_status()
+        if not ready and self.settings.clip_enabled:
+            self.statusBar().showMessage(f"Container CLIP model unavailable: {msg}", 8000)
+
+    def _on_clip_camera_state(self, cid: str, state: str, score: float, detail: str):
+        tile = self.tiles.get(cid)
+        if tile and self.settings.clip_enabled and tile.cam.auto_capture:
+            tile.set_clip_state(state, score, detail)
+
+    def _on_container_captured(self, cid: str, saved_path: str, score: float):
+        self._captured_count += 1
+        tile = self.tiles.get(cid)
+        if tile:
+            tile.flash_captured()
+        cam = self._cam(cid)
+        name = cam.name if cam else cid
+        self.statusBar().showMessage(
+            f"[{name}] Container captured (score {score:.2f}) -> {saved_path}", 6000
+        )
+        self._update_status()
 
     def _update_status(self):
         live = sum(1 for t in self.tiles.values() if t._state == "live")
         shown = sum(1 for c in self.cameras if c.enabled)
+        clip_label = (
+            f"{self._clip_status_text} · {self._captured_count} captured"
+            if self.settings.clip_enabled
+            else "CLIP: paused"
+        )
         self.stats_label.setText(
-            f"{len(self.cameras)} cameras · {shown} enabled · {len(self.tiles)} streaming · {live} live  ")
+            f"{len(self.cameras)} cameras · {shown} enabled · {len(self.tiles)} streaming · {live} live · {clip_label}  ")
 
     def _save(self):
         try:
@@ -1482,6 +2238,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, e):
         self._save()
+        self.clip_service.stop()
         for t in self.tiles.values():
             t.detach()          # threads are daemons; they exit with the process
         super().closeEvent(e)

@@ -209,6 +209,7 @@ class ContainerDetector:
         exit_frames: int = 12,
         cooldown_sec: float = 3.0,
         var_threshold: float = 36.0,
+        every_frame: bool = True,
     ):
         self.roi = roi
         self.min_area_ratio = min_area_ratio
@@ -222,6 +223,7 @@ class ContainerDetector:
         self.exit_frames = max(1, exit_frames)
         self.cooldown_sec = max(0.0, cooldown_sec)
         self.var_threshold = var_threshold
+        self.every_frame = every_frame
 
         self._open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         self._close_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))
@@ -330,6 +332,12 @@ class ContainerDetector:
             if found and cooldown_ok:
                 self._confirm_streak += 1
                 if self._confirm_streak >= self.confirm_frames:
+                    if self.every_frame:
+                        self.state = "PRESENT"
+                        self._confirm_streak = 0
+                        self._clear_streak = 0
+                        self._last_capture_ts = now_mono
+                        return frame.copy(), datetime.now(), box, self.state
                     self.state = "ENTERING"
                     self._settle_count = 1
                     self._since_peak = 0
@@ -378,8 +386,12 @@ class ContainerDetector:
                 self.state = "IDLE"
                 self._confirm_streak = 0
                 self._clear_streak = 0
-        else:
-            self._clear_streak = 0
+            return None, None, None, self.state
+
+        self._clear_streak = 0
+        if self.every_frame:
+            self._last_capture_ts = now_mono
+            return frame.copy(), datetime.now(), box, self.state
         return None, None, box, self.state
 
     def _finalize_capture(
@@ -424,6 +436,14 @@ def save_capture(
     ms = captured_at.microsecond // 1000
     filename = f"{prefix}container_{captured_at:%Y%m%d_%H%M%S}_{ms:03d}.jpg"
     out_path = output_dir / filename
+    if out_path.exists():
+        seq = 1
+        while True:
+            candidate = output_dir / f"{prefix}container_{captured_at:%Y%m%d_%H%M%S}_{ms:03d}_{seq:02d}.jpg"
+            if not candidate.exists():
+                out_path = candidate
+                break
+            seq += 1
     cv2.imwrite(str(out_path), img, [cv2.IMWRITE_JPEG_QUALITY, 95])
     return out_path
 
@@ -629,6 +649,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Minimum seconds between consecutive captures (default: 3.0).",
     )
     p.add_argument(
+        "--peak-only",
+        action="store_true",
+        help="Capture only a single peak-area frame per container instead of every detected frame.",
+    )
+    p.add_argument(
         "--draw-box",
         action="store_true",
         help="Also draw the detection bounding box on saved images.",
@@ -687,6 +712,7 @@ def main() -> int:
             settle_frames=args.settle_frames,
             exit_frames=args.exit_frames,
             cooldown_sec=args.cooldown,
+            every_frame=not args.peak_only,
         )
 
     try:
